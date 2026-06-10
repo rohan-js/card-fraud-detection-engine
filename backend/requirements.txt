@@ -1,0 +1,12 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.8
+numpy>=2.0
+redis>=5.0
+sqlalchemy>=2.0
+pandas>=2.2
+scikit-learn>=1.5
+xgboost>=2.1
+shap>=0.46
+confluent-kafka>=2.5
+orjson>=3.10

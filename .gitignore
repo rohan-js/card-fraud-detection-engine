@@ -1,0 +1,15 @@
+.env
+plan.md
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+node_modules/
+dist/
+build/
+backend/artifacts/
+backend/data/
+*.db
+*.sqlite3
