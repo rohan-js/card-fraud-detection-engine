@@ -6,7 +6,7 @@ import os
 import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -22,15 +22,25 @@ def sigmoid(values: np.ndarray) -> np.ndarray:
 
 
 def roc_auc_score(y_true: Sequence[int], y_score: Sequence[float]) -> float:
-    pairs = sorted(zip(y_score, y_true), key=lambda item: item[0])
-    n_pos = sum(y_true)
-    n_neg = len(y_true) - n_pos
+    scores = np.asarray(y_score, dtype=float)
+    labels = np.asarray(y_true, dtype=int)
+    n_pos = int(labels.sum())
+    n_neg = len(labels) - n_pos
     if n_pos == 0 or n_neg == 0:
         return 0.5
-    rank_sum = 0.0
-    for rank, (_, label) in enumerate(pairs, start=1):
-        if label:
-            rank_sum += rank
+    order = np.argsort(scores, kind="mergesort")
+    sorted_scores = scores[order]
+    sorted_labels = labels[order]
+    # Midranks: ties receive the average of their ordinal ranks (Mann-Whitney U).
+    ranks = np.empty(len(scores), dtype=float)
+    i = 0
+    while i < len(scores):
+        j = i
+        while j + 1 < len(scores) and sorted_scores[j + 1] == sorted_scores[i]:
+            j += 1
+        ranks[i : j + 1] = (i + j) / 2.0 + 1.0
+        i = j + 1
+    rank_sum = float(ranks[sorted_labels == 1].sum())
     return float((rank_sum - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
 
 
@@ -58,15 +68,11 @@ def pr_auc_score(y_true: Sequence[int], y_score: Sequence[float]) -> float:
 
 
 def f1_score_at_threshold(y_true: Sequence[int], y_score: Sequence[float], threshold: float) -> float:
-    tp = fp = fn = 0
-    for truth, score in zip(y_true, y_score):
-        pred = int(score >= threshold)
-        if pred and truth:
-            tp += 1
-        elif pred and not truth:
-            fp += 1
-        elif not pred and truth:
-            fn += 1
+    truth = np.asarray(y_true, dtype=bool)
+    pred = np.asarray(y_score, dtype=float) >= threshold
+    tp = int(np.sum(pred & truth))
+    fp = int(np.sum(pred & ~truth))
+    fn = int(np.sum(~pred & truth))
     precision = tp / max(1, tp + fp)
     recall = tp / max(1, tp + fn)
     if precision + recall == 0:
@@ -75,17 +81,29 @@ def f1_score_at_threshold(y_true: Sequence[int], y_score: Sequence[float], thres
 
 
 def best_f1_threshold(y_true: Sequence[int], y_score: Sequence[float]) -> Tuple[float, float]:
-    candidates = sorted(set(float(score) for score in y_score))
-    if not candidates:
+    """Find the >=-threshold maximizing F1. Vectorized: sort once, sweep
+    cumulative TP/FP. O(n log n) so it is safe on full-scale datasets."""
+    scores = np.asarray(y_score, dtype=float)
+    labels = np.asarray(y_true, dtype=float)
+    if len(scores) == 0:
         return 0.5, 0.0
-    best_threshold = 0.5
-    best_f1 = -1.0
-    for threshold in candidates:
-        f1 = f1_score_at_threshold(y_true, y_score, threshold)
-        if f1 > best_f1:
-            best_f1 = f1
-            best_threshold = threshold
-    return best_threshold, best_f1
+    order = np.argsort(-scores, kind="mergesort")
+    s = scores[order]
+    l = labels[order]
+    tp = np.cumsum(l)
+    fp = np.cumsum(1.0 - l)
+    n_pos = float(l.sum())
+    # A threshold flags everything scoring >= it, so F1 is only well defined at
+    # the end of each tie group; evaluate the sweep at those boundaries.
+    boundary = np.append(np.nonzero(np.diff(s))[0], len(s) - 1)
+    tp_b = tp[boundary]
+    fp_b = fp[boundary]
+    precision = tp_b / np.maximum(1.0, tp_b + fp_b)
+    recall = tp_b / n_pos if n_pos > 0 else np.zeros_like(tp_b)
+    denom = precision + recall
+    f1 = np.where(denom > 0, 2 * precision * recall / np.where(denom > 0, denom, 1.0), 0.0)
+    k = int(np.argmax(f1))
+    return float(s[boundary[k]]), float(f1[k])
 
 
 @dataclass
@@ -129,6 +147,7 @@ class LinearFraudModel:
             intercept -= learning_rate * grad_b
         model = cls(list(feature_names), mean_, scale_, weights, intercept)
         model.metadata["positive_weight"] = float(pos_weight)
+        model.metadata["backend"] = "linear-numpy"
         return model
 
     def transform(self, X: np.ndarray) -> np.ndarray:
@@ -139,25 +158,29 @@ class LinearFraudModel:
         Z = self.transform(X)
         return sigmoid(Z @ self.weights + self.intercept)
 
+    def prewarm(self) -> None:
+        # Linear model needs no explainer construction.
+        return None
+
     def predict_one(self, feature_map: Dict[str, float]) -> float:
         vec = np.asarray([float(feature_map.get(name, 0.0)) for name in self.feature_names], dtype=float)
         return float(self.predict_proba(vec.reshape(1, -1))[0])
 
     def top_contributions(self, feature_map: Dict[str, float], top_n: int = 5) -> List[Dict[str, float]]:
+        # For a linear model on standardized features, w*z is the exact
+        # Shapley decomposition of the prediction around the base rate.
         vec = np.asarray([float(feature_map.get(name, 0.0)) for name in self.feature_names], dtype=float)
         z = (vec - self.mean_) / self.scale_
         contributions = z * self.weights
         ranked = np.argsort(-np.abs(contributions))[:top_n]
-        output = []
-        for idx in ranked:
-            output.append(
-                {
-                    "name": self.feature_names[idx],
-                    "value": float(vec[idx]),
-                    "shap_value": float(contributions[idx]),
-                }
-            )
-        return output
+        return [
+            {
+                "name": self.feature_names[idx],
+                "value": float(vec[idx]),
+                "shap_value": float(contributions[idx]),
+            }
+            for idx in ranked
+        ]
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -176,6 +199,7 @@ class XGBoostFraudModel:
     booster: Any
     threshold: float = 0.52
     metadata: Dict[str, float] = field(default_factory=dict)
+    _explainer: Any = field(default=None, repr=False)
 
     @classmethod
     def fit(cls, X: np.ndarray, y: np.ndarray, feature_names: Sequence[str]) -> "XGBoostFraudModel":
@@ -204,8 +228,37 @@ class XGBoostFraudModel:
             metadata={"positive_weight": float(negative / positive), "backend": "xgboost"},
         )
 
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        # TreeExplainer holds live references into the trees and is rebuilt lazily.
+        state["_explainer"] = None
+        return state
+
+    def _get_explainer(self) -> Any:
+        if self._explainer is None:
+            try:
+                import shap  # type: ignore
+
+                self._explainer = shap.TreeExplainer(self.booster)
+            except Exception:
+                self._explainer = False
+        return self._explainer
+
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         return np.asarray(self.booster.predict_proba(X)[:, 1], dtype=float)
+
+    def prewarm(self) -> None:
+        # Build the SHAP TreeExplainer AND run one throwaway explanation so the
+        # first flagged transaction on a live server pays neither the
+        # multi-second construction cost nor the library's own first-call warmup.
+        explainer = self._get_explainer()
+        if explainer is not False:
+            try:
+                rng = np.random.default_rng(0)
+                sample = {name: float(v) for name, v in zip(self.feature_names, rng.random(len(self.feature_names)) * 10.0)}
+                self.top_contributions(sample, top_n=2)
+            except Exception:
+                pass
 
     def predict_one(self, feature_map: Dict[str, float]) -> float:
         vec = np.asarray([float(feature_map.get(name, 0.0)) for name in self.feature_names], dtype=float)
@@ -213,14 +266,17 @@ class XGBoostFraudModel:
 
     def top_contributions(self, feature_map: Dict[str, float], top_n: int = 5) -> List[Dict[str, float]]:
         vec = np.asarray([float(feature_map.get(name, 0.0)) for name in self.feature_names], dtype=float)
-        try:
-            import shap  # type: ignore
-
-            values = shap.TreeExplainer(self.booster).shap_values(vec.reshape(1, -1))
-            if isinstance(values, list):
-                values = values[0]
-            contributions = np.asarray(values).reshape(-1)
-        except Exception:
+        contributions: Optional[np.ndarray] = None
+        explainer = self._get_explainer()
+        if explainer is not False:
+            try:
+                values = explainer.shap_values(vec.reshape(1, -1))
+                if isinstance(values, list):
+                    values = values[1] if len(values) > 1 else values[0]
+                contributions = np.asarray(values, dtype=float).reshape(-1)
+            except Exception:
+                contributions = None
+        if contributions is None:
             importances = np.asarray(getattr(self.booster, "feature_importances_", np.ones(len(self.feature_names))), dtype=float)
             contributions = importances * vec
         ranked = np.argsort(-np.abs(contributions))[:top_n]
@@ -251,14 +307,12 @@ def train_fraud_model(X: np.ndarray, y: np.ndarray, feature_names: Sequence[str]
     return LinearFraudModel.fit(X, y, feature_names=feature_names)
 
 
-def evaluate_model(model: LinearFraudModel | XGBoostFraudModel, X: np.ndarray, y: np.ndarray, threshold: float | None = None) -> Dict[str, float]:
-    threshold = model.threshold if threshold is None else threshold
+def evaluate_model(model: LinearFraudModel | XGBoostFraudModel, X: np.ndarray, y: np.ndarray, threshold: float) -> Dict[str, float]:
     scores = model.predict_proba(X)
-    threshold, best_f1 = best_f1_threshold(y, scores) if threshold is None else (threshold, f1_score_at_threshold(y, scores, threshold))
     return {
         "roc_auc": roc_auc_score(y, scores),
         "pr_auc": pr_auc_score(y, scores),
         "f1": f1_score_at_threshold(y, scores, threshold),
-        "best_f1": best_f1,
-        "threshold": threshold,
+        "best_f1": best_f1_threshold(y, scores)[1],
+        "threshold": float(threshold),
     }

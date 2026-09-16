@@ -107,6 +107,16 @@ export default function App() {
     }
   }
 
+  async function reviewAlert(event, txnId) {
+    event.stopPropagation();
+    try {
+      await api.review(txnId);
+      await refresh();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
   const shapFeatures = selected?.top_features || prediction?.top_features || [];
 
   return (
@@ -137,6 +147,7 @@ export default function App() {
                 <th>Txn</th>
                 <th>Score</th>
                 <th>Threshold</th>
+                <th>Status</th>
               </tr>
             </thead>
             <tbody>
@@ -145,6 +156,15 @@ export default function App() {
                   <td>{alert.txn_id}</td>
                   <td>{Number(alert.fraud_score).toFixed(3)}</td>
                   <td>{Number(alert.threshold_at_time).toFixed(3)}</td>
+                  <td>
+                    {alert.reviewed ? (
+                      <span className="badge ok">reviewed</span>
+                    ) : (
+                      <button className="link" onClick={(e) => reviewAlert(e, alert.txn_id)}>
+                        Acknowledge
+                      </button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

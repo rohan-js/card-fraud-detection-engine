@@ -4,10 +4,13 @@ import csv
 import json
 import math
 import random
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean, median, pstdev
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
+
+# Kaggle IEEE-CIS TransactionDT is seconds since ~2017-12-01, not unix epoch.
+KAGGLE_DT_REFERENCE_DEFAULT = 1_512_086_400
 
 
 @dataclass
@@ -41,109 +44,165 @@ def _safe_int(value: str | None, default: int = 0) -> int:
         return default
 
 
-def generate_synthetic_transactions(rows: int = 6000, seed: int = 7) -> List[RawTransaction]:
+NIGHT_HOURS = {23, 0, 1, 2, 3, 4, 5}
+
+
+def generate_synthetic_transactions(rows: int = 20000, seed: int = 7) -> List[RawTransaction]:
+    """Seeded transaction stream whose fraud signal a velocity-aware model can
+    learn:
+
+    - Organic traffic: steady per-card cadence, low base fraud rate driven by a
+      logit over time-of-day, email domain, product code, device and amount.
+    - Card-testing episodes (~1%): a stolen card fires a burst of tiny
+      authorization attempts within a couple of minutes, closing with one
+      large fraudulent charge — the classic pattern velocity features exist to
+      catch, so ``velocity_card_10m``/``velocity_card_1h`` become genuinely
+      predictive instead of decorative.
+    """
     rng = random.Random(seed)
-    cards = [f"{1000 + i}" for i in range(120)]
+    cards = [f"{1000 + i}" for i in range(600)]
     card4_choices = ["visa", "mastercard", "discover", "american express"]
     card6_choices = ["credit", "debit", "charge card"]
     email_choices = ["gmail.com", "yahoo.com", "outlook.com", "proton.me", "corp.local", "mailinator.com"]
+    stolen_email_choices = ["mailinator.com", "proton.me"]
     product_choices = ["W", "H", "C", "S", "R"]
-    device_types = ["desktop", "mobile"]
-    device_infos = ["windows", "macos", "android", "ios", "linux"]
 
     rows_out: List[RawTransaction] = []
     ts = 1_700_000_000
-    for idx in range(rows):
+    idx = 0
+
+    def make(card1: str, email: str, device_type: str, product_cd: str, amount: float, at: int, fraud: int) -> RawTransaction:
+        return RawTransaction(
+            transaction_id=f"syn_{idx:07d}",
+            transaction_amt=round(amount, 2),
+            card1=card1,
+            card4=rng.choices(card4_choices, weights=[0.48, 0.28, 0.08, 0.16], k=1)[0],
+            card6=rng.choices(card6_choices, weights=[0.72, 0.25, 0.03], k=1)[0],
+            addr1=rng.randint(100, 900),
+            addr2=0,
+            p_emaildomain=email,
+            product_cd=product_cd,
+            device_type=device_type,
+            device_info=rng.choice(["windows", "macos", "android", "ios", "linux"]),
+            transaction_dt=at,
+            is_fraud=fraud,
+        )
+
+    while idx < rows:
+        ts += rng.randint(2, 60)
+        idx_start = idx
+        if rng.random() < 0.012 and rows - idx > 3:
+            card = rng.choice(cards)
+            email = rng.choice(stolen_email_choices)
+            product = rng.choice(["H", "R"])
+            burst_ts = ts
+            k = rng.randint(2, 6)
+            for j in range(k):
+                if idx >= rows:
+                    break
+                burst_ts += rng.randint(5, 25)
+                if j == k - 1:
+                    amount = rng.uniform(150.0, 950.0)
+                    fraud = int(rng.random() < 0.85)
+                else:
+                    amount = rng.uniform(0.5, 9.99)
+                    fraud = int(rng.random() < 0.6)
+                rows_out.append(make(card, email, "mobile", product, amount, burst_ts, fraud))
+                idx += 1
+            ts = burst_ts
+            if idx == idx_start:
+                continue
+            continue
+
         card1 = rng.choice(cards)
         product_cd = rng.choice(product_choices)
-        card4 = rng.choices(card4_choices, weights=[0.48, 0.28, 0.08, 0.16], k=1)[0]
-        card6 = rng.choices(card6_choices, weights=[0.72, 0.25, 0.03], k=1)[0]
-        email = rng.choices(email_choices, weights=[0.34, 0.21, 0.18, 0.09, 0.10, 0.08], k=1)[0]
-        device_type = rng.choice(device_types)
-        device_info = rng.choice(device_infos)
-        addr1 = rng.randint(100, 900)
-        addr2 = max(0, addr1 + rng.randint(-7, 7))
+        email = rng.choices(email_choices, weights=[0.40, 0.22, 0.16, 0.06, 0.08, 0.08], k=1)[0]
+        device_type = rng.choices(["desktop", "mobile"], weights=[0.7, 0.3], k=1)[0]
         base_amount = rng.lognormvariate(4.0, 0.8)
-        nighttime = int((ts // 3600) % 24 in {23, 0, 1, 2, 3, 4, 5})
-        suspicious_email = int(email in {"mailinator.com", "corp.local"})
+        nighttime = int((ts // 3600) % 24 in NIGHT_HOURS)
+        suspicious_email = int(email in {"mailinator.com", "corp.local", "proton.me"})
         risky_product = int(product_cd in {"H", "R"})
         mobile = int(device_type == "mobile")
         high_amount = int(base_amount > 350)
         fraud_logit = (
-            -3.2
+            -3.9
             + 0.9 * nighttime
-            + 0.8 * suspicious_email
+            + 0.9 * suspicious_email
             + 0.7 * risky_product
             + 0.5 * mobile
-            + 0.6 * high_amount
-            + 0.35 * (card4 == "discover")
-            + 0.2 * (card6 == "charge card")
+            + 0.8 * high_amount
+            + 0.35 * (card1 in cards[:60])
             + rng.gauss(0, 0.7)
         )
         fraud_prob = 1 / (1 + math.exp(-fraud_logit))
         is_fraud = int(rng.random() < fraud_prob)
         if is_fraud:
             base_amount *= rng.uniform(1.4, 3.0)
-        rows_out.append(
-            RawTransaction(
-                transaction_id=f"syn_{idx:07d}",
-                transaction_amt=round(base_amount, 2),
-                card1=card1,
-                card4=card4,
-                card6=card6,
-                addr1=addr1,
-                addr2=addr2,
-                p_emaildomain=email,
-                product_cd=product_cd,
-                device_type=device_type,
-                device_info=device_info,
-                transaction_dt=ts,
-                is_fraud=is_fraud,
-            )
-        )
-        ts += rng.randint(3, 120)
+        row = make(card1, email, device_type, product_cd, base_amount, ts, is_fraud)
+        # keep organic addr1/addr2 close (no systematic mismatch)
+        addr1 = rng.randint(100, 900)
+        row.addr1 = addr1
+        row.addr2 = max(0, addr1 + rng.randint(-7, 7))
+        rows_out.append(row)
+        idx += 1
     return rows_out
 
 
-def load_transactions(path: Path | str | None) -> List[RawTransaction]:
+def load_transactions(
+    path: Path | str | None,
+    max_rows: int | None = None,
+    dt_reference: int = KAGGLE_DT_REFERENCE_DEFAULT,
+    synthetic_rows: int = 20000,
+) -> List[RawTransaction]:
     if not path:
-        return generate_synthetic_transactions()
+        return generate_synthetic_transactions(rows=synthetic_rows)
     resolved = Path(path)
     if not resolved.exists():
-        return generate_synthetic_transactions()
+        return generate_synthetic_transactions(rows=synthetic_rows)
 
     records: List[RawTransaction] = []
+    cap = max_rows if max_rows and max_rows > 0 else None
     with resolved.open("r", newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
         for idx, row in enumerate(reader):
+            if cap is not None and idx >= cap:
+                break
+            kaggle_dt = row.get("TransactionDT")
+            if kaggle_dt is not None:
+                transaction_dt = _safe_int(kaggle_dt, idx) + dt_reference
+            else:
+                transaction_dt = _safe_int(row.get("transaction_dt"), idx)
             records.append(
                 RawTransaction(
                     transaction_id=str(row.get("TransactionID") or row.get("transaction_id") or f"csv_{idx}"),
-                    transaction_amt=_safe_float(row.get("TransactionAmt"), 0.0),
+                    transaction_amt=_safe_float(row.get("TransactionAmt") or row.get("transaction_amt"), 0.0),
                     card1=str(row.get("card1") or "0"),
                     card4=str(row.get("card4") or "visa"),
                     card6=str(row.get("card6") or "credit"),
                     addr1=_safe_int(row.get("addr1"), 0),
                     addr2=_safe_int(row.get("addr2"), 0),
-                    p_emaildomain=str(row.get("P_emaildomain") or "unknown"),
-                    product_cd=str(row.get("ProductCD") or "W"),
-                    device_type=str(row.get("DeviceType") or "desktop"),
-                    device_info=str(row.get("DeviceInfo") or "generic"),
-                    transaction_dt=_safe_int(row.get("TransactionDT"), idx),
-                    is_fraud=_safe_int(row.get("isFraud") or row.get("isfraud"), 0),
+                    p_emaildomain=str(row.get("P_emaildomain") or row.get("p_emaildomain") or "unknown"),
+                    product_cd=str(row.get("ProductCD") or row.get("product_cd") or "W"),
+                    device_type=str(row.get("DeviceType") or row.get("device_type") or "desktop"),
+                    device_info=str(row.get("DeviceInfo") or row.get("device_info") or "generic"),
+                    transaction_dt=transaction_dt,
+                    is_fraud=_safe_int(row.get("isFraud") or row.get("is_fraud"), 0),
                 )
             )
     if not records:
-        return generate_synthetic_transactions()
+        return generate_synthetic_transactions(rows=synthetic_rows)
     return records
 
 
-def stratified_time_split(
+def time_split(
     records: Sequence[RawTransaction],
     train_ratio: float = 0.7,
     val_ratio: float = 0.15,
     test_ratio: float = 0.15,
 ) -> Tuple[List[RawTransaction], List[RawTransaction], List[RawTransaction]]:
+    """Chronological 70/15/15 split. Fraud data drifts with calendar time, so
+    train must precede validation which must precede the test window; random
+    splits would leak future information backwards."""
     if round(train_ratio + val_ratio + test_ratio, 4) != 1.0:
         raise ValueError("split ratios must sum to 1.0")
     ordered = sorted(records, key=lambda item: item.transaction_dt)
@@ -151,6 +210,10 @@ def stratified_time_split(
     train_end = max(1, int(total * train_ratio))
     val_end = max(train_end + 1, int(total * (train_ratio + val_ratio)))
     return ordered[:train_end], ordered[train_end:val_end], ordered[val_end:]
+
+
+# Backwards-compatible alias for the previous (misleading) name.
+stratified_time_split = time_split
 
 
 def build_risk_tables(records: Sequence[RawTransaction]) -> Dict[str, Dict[str, float]]:
@@ -196,12 +259,14 @@ def build_baselines(records: Sequence[RawTransaction]) -> Dict[str, Dict[str, fl
             "median": round(median(values), 6),
         }
 
+    card_stats = {card: summary(values) for card, values in by_card.items()}
+    product_stats = {product: summary(values) for product, values in by_card_product.items()}
     baselines = {
         "global": summary(all_amounts),
-        "card1": {card: summary(values)["mean"] for card, values in by_card.items()},
-        "card1_std": {card: summary(values)["std"] for card, values in by_card.items()},
-        "card1_median": {card: summary(values)["median"] for card, values in by_card.items()},
-        "product_cd": {product: summary(values)["mean"] for product, values in by_card_product.items()},
+        "card1": {card: stats["mean"] for card, stats in card_stats.items()},
+        "card1_std": {card: stats["std"] for card, stats in card_stats.items()},
+        "card1_median": {card: stats["median"] for card, stats in card_stats.items()},
+        "product_cd": {product: stats["mean"] for product, stats in product_stats.items()},
     }
     return baselines
 

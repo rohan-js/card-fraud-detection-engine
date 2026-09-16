@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import json
-import queue
+import logging
 import threading
 import time
-from collections import defaultdict, deque
-from dataclasses import asdict
-from typing import Any, Callable, Deque, Dict, Iterable, Optional
-
-from .data import RawTransaction
+from collections import deque
+from typing import Any, Deque, Dict, Optional
 
 try:
     from confluent_kafka import Consumer, Producer  # type: ignore
@@ -16,25 +13,29 @@ except Exception:  # pragma: no cover - optional dependency
     Consumer = None
     Producer = None
 
+logger = logging.getLogger("fraud.stream")
+
 
 class InMemoryBroker:
     def __init__(self) -> None:
-        self.topics: Dict[str, Deque[dict[str, Any]]] = defaultdict(deque)
+        self.topics: Dict[str, Deque[dict[str, Any]]] = {}
         self.lock = threading.Lock()
 
     def publish(self, topic: str, payload: dict[str, Any]) -> None:
         with self.lock:
-            self.topics[topic].append(payload)
+            self.topics.setdefault(topic, deque()).append(payload)
 
     def consume(self, topic: str) -> Optional[dict[str, Any]]:
         with self.lock:
-            if not self.topics[topic]:
+            queue = self.topics.get(topic)
+            if not queue:
                 return None
-            return self.topics[topic].popleft()
+            return queue.popleft()
 
     def size(self, topic: str) -> int:
         with self.lock:
-            return len(self.topics[topic])
+            queue = self.topics.get(topic)
+            return len(queue) if queue else 0
 
 
 class KafkaLikeBroker:
@@ -63,6 +64,9 @@ class KafkaLikeBroker:
         if message is None or message.error():
             return None
         payload = json.loads(message.value().decode("utf-8"))
+        # Commit only after the message has been fully processed (the engine
+        # has already written to the audit store by the time we return),
+        # giving at-least-once semantics; the txn_id PK upsert deduplicates.
         self.consumer.commit(message=message, asynchronous=False)
         return payload
 
@@ -76,9 +80,19 @@ class StreamProcessor:
         self.scored_topic = scored_topic
         self._stop = threading.Event()
         self.thread: threading.Thread | None = None
+        self.errors = 0
+        self.dead_letters: Deque[dict[str, Any]] = deque(maxlen=100)
 
-    def process_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        result = self.engine.score_transaction_payload(payload)
+    def process_payload(self, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+        try:
+            result = self.engine.score_transaction_payload(payload)
+        except Exception as exc:
+            # A malformed message must not kill the consumer loop; capture it
+            # for inspection and keep draining the stream.
+            self.errors += 1
+            self.dead_letters.append({"error": str(exc), "payload": payload})
+            logger.exception("failed to score transaction payload")
+            return None
         self.broker.publish(self.scored_topic, result)
         if result["is_flagged"]:
             self.broker.publish(self.alert_topic, result)
@@ -104,3 +118,6 @@ class StreamProcessor:
         self._stop.set()
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=2.0)
+
+    def status(self) -> Dict[str, Any]:
+        return {"errors": self.errors, "pending": self.broker.size(self.source_topic)}

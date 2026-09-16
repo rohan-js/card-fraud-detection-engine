@@ -17,7 +17,7 @@ class TransactionInput(BaseModel):
     product_cd: str = "W"
     device_type: str = "desktop"
     device_info: str = "generic"
-    transaction_dt: int = 0
+    transaction_dt: Optional[int] = None
 
 
 class PredictionResponse(BaseModel):

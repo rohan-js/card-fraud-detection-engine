@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict
 from typing import Dict, Mapping
 
 from .data import RawTransaction
@@ -33,7 +32,9 @@ class FeatureEngineer:
         card_median = float(self.baselines.get("card1_median", {}).get(record.card1, self.baselines.get("global", {}).get("median", amount)))
 
         hour = int((record.transaction_dt // 3600) % 24)
-        day = int((record.transaction_dt // 86_400) % 7)
+        # day_of_week uses the Monday=0 convention (epoch day 0 is a Thursday),
+        # so is_weekend's {5, 6} really means Saturday/Sunday.
+        day = int((record.transaction_dt // 86_400 + 3) % 7)
 
         features = {
             "amt": amount,

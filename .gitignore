@@ -13,3 +13,8 @@ backend/artifacts/
 backend/data/
 *.db
 *.sqlite3
+
+# Local tooling / editor artifacts (not part of the project)
+.zcode/
+debug.log
+*.log
